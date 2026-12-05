@@ -1,0 +1,81 @@
+# Production stack for EC2. Images are pulled from Amazon ECR (built by
+# .github/workflows/deploy.yml); nothing is built on the server.
+#
+# The deploy workflow copies this file to the server and writes a .env next to it with:
+#   ECR_REGISTRY, FRONTEND_REPOSITORY, BACKEND_REPOSITORY, IMAGE_TAG,
+#   CLIENT_URL, MONGODB_URI (the last two from GitHub secrets)
+#
+# Only the frontend container is published, and only on 127.0.0.1:3000: the host's
+# Nginx (port 80/443) proxies to it. The container's own Nginx serves the React app
+# and proxies /api to the backend, so the backend and MongoDB stay on the private network.
+
+name: todo-fullstack
+
+services:
+  frontend:
+    image: ${ECR_REGISTRY:?}/${FRONTEND_REPOSITORY:-todo-frontend}:${IMAGE_TAG:-latest}
+    container_name: todo-frontend
+    ports:
+      - "127.0.0.1:${APP_PORT:-3000}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+    networks:
+      - todo-net
+
+  backend:
+    image: ${ECR_REGISTRY:?}/${BACKEND_REPOSITORY:-todo-backend}:${IMAGE_TAG:-latest}
+    container_name: todo-backend
+    environment:
+      PORT: 3001
+      NODE_ENV: production
+      # From GitHub secrets, via the .env the deploy workflow writes
+      CLIENT_URL: ${CLIENT_URL:?CLIENT_URL is required}
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongodb:27017/todo_app}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3001/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - todo-net
+
+  mongodb:
+    image: mongo:8.0
+    container_name: todo-mongodb
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+    networks:
+      - todo-net
+
+networks:
+  todo-net:
+    driver: bridge
+
+volumes:
+  mongo_data:

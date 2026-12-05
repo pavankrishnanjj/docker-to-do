@@ -1,0 +1,95 @@
+# Full-stack Todo app: React (Vite build served by Nginx) + Express API + MongoDB
+#
+#   docker compose up --build
+#
+#   Frontend: http://localhost:${FRONTEND_PORT:-3000}
+#   API:      http://localhost:${BACKEND_PORT:-3001}/api   (health: /api/health)
+#
+# Ports can be overridden from a root-level .env file or the shell, e.g.
+#   FRONTEND_PORT=8080 BACKEND_PORT=8081 docker compose up --build
+# CLIENT_URL (CORS) and VITE_API_BASE_URL are derived from them so they stay in sync.
+
+name: todo-fullstack
+
+services:
+  frontend:
+    build:
+      context: ./client
+      args:
+        # Baked into the static bundle at build time; the browser calls the API
+        # through the host-published backend port.
+        VITE_API_BASE_URL: http://localhost:${BACKEND_PORT:-3001}/api
+    image: todo-fullstack-frontend
+    container_name: todo-frontend
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+    networks:
+      - todo-net
+
+  backend:
+    build: ./server
+    image: todo-fullstack-backend
+    container_name: todo-backend
+    ports:
+      - "${BACKEND_PORT:-3001}:3001"
+    environment:
+      PORT: 3001
+      MONGODB_URI: mongodb://mongodb:27017/todo_app
+      NODE_ENV: production
+      # Must match the origin the browser loads the frontend from (comma-separated list allowed).
+      CLIENT_URL: http://localhost:${FRONTEND_PORT:-3000}
+    healthcheck:
+      # /api/health returns 503 until Mongoose is connected
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3001/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - todo-net
+
+  mongodb:
+    image: mongo:8.0
+    container_name: todo-mongodb
+    # Bound to localhost only, so tools like MongoDB Compass can connect
+    # (mongodb://localhost:27017/todo_app) without exposing the DB to the network.
+    ports:
+      - "127.0.0.1:${MONGO_PORT:-27017}:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+    networks:
+      - todo-net
+
+networks:
+  todo-net:
+    driver: bridge
+
+volumes:
+  mongo_data:

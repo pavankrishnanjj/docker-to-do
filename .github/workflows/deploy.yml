@@ -1,0 +1,170 @@
+name: Build & Deploy Todo App to AWS (ECR + EC2)
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - ".gitignore"
+  workflow_dispatch:
+
+# Never run two deploys at once; a newer push waits for the running one.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  FRONTEND_REPOSITORY: todo-frontend
+  BACKEND_REPOSITORY: todo-backend
+  IMAGE_TAG: ${{ github.sha }}
+  DEPLOY_DIR: /home/ubuntu/todo-app
+
+jobs:
+  build:
+    name: Build & push ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - service: frontend
+            context: ./client
+            repository: todo-frontend
+          - service: backend
+            context: ./server
+            repository: todo-backend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Ensure ECR repository exists
+        run: |
+          aws ecr describe-repositories --repository-names "${{ matrix.repository }}" >/dev/null 2>&1 \
+            || aws ecr create-repository \
+                 --repository-name "${{ matrix.repository }}" \
+                 --image-scanning-configuration scanOnPush=true >/dev/null
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          push: true
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/${{ matrix.repository }}:${{ env.IMAGE_TAG }}
+            ${{ steps.login-ecr.outputs.registry }}/${{ matrix.repository }}:latest
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  deploy:
+    name: Deploy to EC2
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # The runner fetches a short-lived (12h) ECR token and hands it to the
+      # server, so the EC2 instance needs neither the AWS CLI nor AWS keys.
+      - name: Get ECR registry and login token
+        id: ecr
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          PASSWORD=$(aws ecr get-login-password --region "$AWS_REGION")
+          echo "::add-mask::$PASSWORD"
+          echo "registry=${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com" >> "$GITHUB_OUTPUT"
+          echo "password=$PASSWORD" >> "$GITHUB_OUTPUT"
+
+      - name: Copy compose file to EC2
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME || 'ubuntu' }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          source: docker-compose.prod.yml
+          target: ${{ env.DEPLOY_DIR }}
+
+      - name: Deploy on EC2
+        uses: appleboy/ssh-action@v1
+        env:
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+          ECR_PASSWORD: ${{ steps.ecr.outputs.password }}
+          # Backend runtime config, from repository secrets
+          CLIENT_URL: ${{ secrets.CLIENT_URL }}
+          MONGODB_URI: ${{ secrets.MONGODB_URI || 'mongodb://mongodb:27017/todo_app' }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME || 'ubuntu' }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          envs: ECR_REGISTRY,ECR_PASSWORD,FRONTEND_REPOSITORY,BACKEND_REPOSITORY,IMAGE_TAG,DEPLOY_DIR,CLIENT_URL,MONGODB_URI
+          command_timeout: 15m
+          script: |
+            set -euo pipefail
+            cd "$DEPLOY_DIR"
+
+            # Install Docker + Compose plugin on first run (Ubuntu)
+            if ! command -v docker >/dev/null 2>&1 || ! sudo docker compose version >/dev/null 2>&1; then
+              echo "Installing Docker..."
+              sudo apt-get update -y
+              sudo apt-get install -y docker.io docker-compose-v2
+              sudo systemctl enable --now docker
+            fi
+
+            if [ -z "$CLIENT_URL" ]; then
+              echo "ERROR: CLIENT_URL secret is not set in GitHub."
+              exit 1
+            fi
+
+            # Regenerated on every deploy from GitHub secrets; read by docker-compose.prod.yml
+            umask 077
+            {
+              printf 'ECR_REGISTRY=%s\n' "$ECR_REGISTRY"
+              printf 'FRONTEND_REPOSITORY=%s\n' "$FRONTEND_REPOSITORY"
+              printf 'BACKEND_REPOSITORY=%s\n' "$BACKEND_REPOSITORY"
+              printf 'IMAGE_TAG=%s\n' "$IMAGE_TAG"
+              printf "CLIENT_URL='%s'\n" "$CLIENT_URL"
+              printf "MONGODB_URI='%s'\n" "$MONGODB_URI"
+            } > .env
+
+            echo "$ECR_PASSWORD" | sudo docker login --username AWS --password-stdin "$ECR_REGISTRY"
+
+            sudo docker compose -f docker-compose.prod.yml pull
+            sudo docker compose -f docker-compose.prod.yml up -d --remove-orphans --wait --wait-timeout 180
+
+            sudo docker logout "$ECR_REGISTRY"
+            sudo docker image prune -af --filter "until=168h" || true
+
+            # Smoke test: frontend container -> backend -> MongoDB, then through host Nginx
+            curl -fsS http://127.0.0.1:3000/api/health
+            echo
+            curl -fsS http://127.0.0.1/api/health || echo "WARNING: host Nginx on :80 is not proxying to 127.0.0.1:3000 (see DEPLOYMENT.md)"
+            echo
+            sudo docker compose -f docker-compose.prod.yml ps
