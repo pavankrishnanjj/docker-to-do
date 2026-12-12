@@ -1,259 +1,133 @@
-# TaskFlow — Full-Stack Todo Application
+# TaskFlow: Dockerised Full-Stack Todo App on AWS
 
-A clean, beginner-friendly full-stack Todo application built with **React**, **Node.js**, **Express**, and **MongoDB (Mongoose)** using JavaScript only.
+A React, Express and MongoDB todo app, containerised with Docker and deployed to AWS EC2 through a GitHub Actions pipeline. Built during the Industry Immersion Program on DevOps at NeST Digital Academy (December 2026).
 
----
-
-## 1. Project Overview & Features
-
-TaskFlow lets users manage daily tasks through a responsive dashboard connected to a REST API and MongoDB database.
-
-### Features
-- **Full CRUD Operations:** Create, view, edit, toggle completion, and delete todos without reloading the page.
-- **Optional Descriptions & Validation:** Required trimmed titles with optional descriptions, validated on both frontend and backend.
-- **Delete Confirmation:** Accessible confirmation dialog before permanently deleting a todo.
-- **Filtering & Live Summary:** Filter by **All**, **Pending**, and **Completed**, with live counts and a completion progress bar.
-- **Responsive Dashboard UI:** Works smoothly on desktop, tablet, and mobile viewports.
-- **Loading & Feedback States:** Spinners during API requests, duplicate-submission prevention, and clear success/error notifications.
-- **Centralized Error Handling:** Consistent JSON error responses and MongoDB ObjectId validation.
+The app itself is simple on purpose. This project is about getting it from a laptop to a running server reliably: containers, private networking, an automated pipeline and a locked-down AWS setup.
 
 ---
 
-## 2. Technology Stack
+## Architecture
 
-- **Frontend:** React 18, Vite 5, JavaScript (JSX), Fetch API, Plain CSS
-- **Backend:** Node.js, Express.js (CommonJS), Mongoose, `dotenv`, `cors`
-- **Database:** MongoDB (local instance or MongoDB Atlas)
-
----
-
-## 3. Folder Structure
-
-```text
-todo-fullstack/
-├── client/
-│   ├── public/
-│   │   └── favicon.svg
-│   ├── src/
-│   │   ├── components/
-│   │   │   ├── ConfirmDialog.jsx
-│   │   │   ├── TodoFilters.jsx
-│   │   │   ├── TodoForm.jsx
-│   │   │   ├── TodoItem.jsx
-│   │   │   ├── TodoList.jsx
-│   │   │   └── TodoSummary.jsx
-│   │   ├── services/
-│   │   │   └── todoService.js
-│   │   ├── App.jsx
-│   │   ├── index.css
-│   │   └── main.jsx
-│   ├── .env.example
-│   ├── index.html
-│   ├── package.json
-│   └── vite.config.js
-│
-├── server/
-│   ├── config/
-│   │   └── db.js
-│   ├── controllers/
-│   │   └── todoController.js
-│   ├── middleware/
-│   │   └── errorMiddleware.js
-│   ├── models/
-│   │   └── Todo.js
-│   ├── routes/
-│   │   └── todoRoutes.js
-│   ├── .env.example
-│   ├── package.json
-│   └── server.js
-│
-├── .gitignore
-└── README.md
+```
+                 GitHub (push to main)
+                          │
+                          ▼
+        GitHub Actions: build images in parallel
+                          │
+                          ▼
+     Amazon ECR (todo-frontend, todo-backend, tagged by commit SHA)
+                          │  pull
+                          ▼
+EC2 (security group allows only 22 and 80)
+┌──────────────────────────────────────────────────────────────┐
+│  host Nginx :80                                              │
+│      │                                                       │
+│      ▼                                                       │
+│  frontend container (127.0.0.1:3000)                         │
+│  Nginx serves the React build and proxies /api               │
+│      │          private Docker network "todo-net"            │
+│      ▼                                                       │
+│  backend container :3001  ──▶  mongodb container :27017      │
+│  (Express, non-root user)      (data in a named volume)      │
+└──────────────────────────────────────────────────────────────┘
 ```
 
----
-
-## 4. Prerequisites
-
-- **Node.js:** v18.x or newer (`node -v`)
-- **npm:** v9.x or newer (`npm -v`)
-- **MongoDB:** Local MongoDB Community Server or a free [MongoDB Atlas](https://www.mongodb.com/atlas) cluster
+Only the frontend container publishes a port, and only on `127.0.0.1`. The API and the database have no published ports in production.
 
 ---
 
-## 5. Installation Steps
+## DevOps highlights
 
-Install dependencies separately in `server` and `client`:
+**Docker**
+- Multi-stage frontend build: Node builds the Vite app, and only the static files ship in an `nginx:alpine` image.
+- The backend image installs production dependencies only (`npm ci --omit=dev`) and runs as the non-root `node` user.
+- Healthchecks control startup order: MongoDB, then the API, then the frontend. `/api/health` returns `503` until the database is connected.
+- MongoDB data lives in a named volume, so it survives restarts and redeploys.
+
+**Networking**
+- The frontend's Nginx reverse-proxies `/api` to the backend, so the browser talks to a single origin.
+- The backend and MongoDB are reachable only on the private Docker network.
+
+**CI/CD** ([`.github/workflows/deploy.yml`](.github/workflows/deploy.yml))
+- Every push to `main` builds both images in parallel, with layer caching.
+- Images are pushed to ECR tagged with the commit SHA and scanned for vulnerabilities on push.
+- The deploy job copies the production compose file to EC2, pulls the images, waits for healthchecks and smoke-tests `/api/health`.
+- A concurrency lock prevents overlapping deploys. Rollback means re-running an earlier successful workflow run.
+
+**AWS security**
+- The pipeline uses an IAM user with a least-privilege policy limited to the `todo-*` ECR repositories.
+- The EC2 instance stores no AWS keys. The pipeline passes it a short-lived ECR login token on each deploy.
+- Runtime configuration comes from GitHub Secrets and is written to the server with `600` permissions.
+
+Full setup steps (IAM policy, EC2, host Nginx, secrets, rollback, backups, HTTPS) are in [DEPLOYMENT.md](DEPLOYMENT.md).
+
+---
+
+## Run it locally with Docker
+
+Requires Docker with the Compose plugin.
 
 ```bash
-# 1. Install backend dependencies
-cd server
-npm install
-
-# 2. Install frontend dependencies
-cd ../client
-npm install
+docker compose up --build
 ```
 
----
+- Frontend: http://localhost:3000
+- API: http://localhost:3001/api (health check: `/api/health`)
+- MongoDB: bound to `127.0.0.1:27017` only, for tools like MongoDB Compass
 
-## 6. Environment Variable Setup
+Ports can be changed with `FRONTEND_PORT`, `BACKEND_PORT` and `MONGO_PORT`, e.g. `FRONTEND_PORT=8080 docker compose up --build`.
 
-Create real `.env` files from the provided `.env.example` templates. Do **not** commit `.env` files to version control.
+## Run it without Docker
 
-### Backend (`server/.env`)
+Requires Node.js 18+ and a MongoDB instance (local or Atlas).
 
 ```bash
 cp server/.env.example server/.env
-```
-
-`server/.env` variables:
-
-```env
-PORT=5000
-MONGODB_URI=mongodb://127.0.0.1:27017/todo_app
-NODE_ENV=development
-CLIENT_URL=http://localhost:5173
-```
-
-### Frontend (`client/.env`)
-
-```bash
 cp client/.env.example client/.env
-```
 
-`client/.env` variables:
-
-```env
-VITE_API_BASE_URL=http://localhost:5000/api
+cd server && npm install && npm run dev     # API on http://localhost:5000
+cd client && npm install && npm run dev     # app on http://localhost:5173
 ```
 
 ---
 
-## 7. Configuring MongoDB (Local or Atlas)
+## Tech stack
 
-### Option A: Local MongoDB
-1. Install MongoDB Community Edition for your OS (on macOS with Homebrew: `brew tap mongodb/brew && brew install mongodb-community`).
-2. Start the local MongoDB service:
-   ```bash
-   # macOS (Homebrew)
-   brew services start mongodb-community
-   ```
-   Or run `mongod --dbpath <your-data-dir>` directly.
-3. Keep `MONGODB_URI=mongodb://127.0.0.1:27017/todo_app` in `server/.env`.
+- **Frontend:** React 18, Vite 5, plain CSS, served by Nginx
+- **Backend:** Node.js, Express, Mongoose
+- **Database:** MongoDB 8
+- **DevOps:** Docker, Docker Compose, GitHub Actions, Amazon ECR, Amazon EC2, VPC and security groups
 
-### Option B: MongoDB Atlas (Cloud)
-1. Create a free cluster in [MongoDB Atlas](https://www.mongodb.com/atlas).
-2. Create a database user and allow network access (e.g., your IP address or `0.0.0.0/0` for development).
-3. Copy the connection string and set it in `server/.env`:
-   ```env
-   MONGODB_URI=mongodb+srv://<username>:<password>@<cluster-url>/todo_app?retryWrites=true&w=majority
-   ```
+## App features
 
----
+- Create, edit, complete and delete todos, with a confirmation before delete
+- Filter by all, pending and completed, with live counts and a progress bar
+- Validation on both frontend and backend, and consistent JSON error responses
 
-## 8. Running the Backend
+## API
 
-From the `server/` directory:
+| Method   | Endpoint                | Purpose                                   |
+| -------- | ----------------------- | ----------------------------------------- |
+| `GET`    | `/api/health`           | API and database status                   |
+| `GET`    | `/api/todos`            | List todos (newest first)                 |
+| `GET`    | `/api/todos/:id`        | Get one todo                              |
+| `POST`   | `/api/todos`            | Create a todo (`title`, `description`)    |
+| `PUT`    | `/api/todos/:id`        | Update `title` and/or `description`       |
+| `PATCH`  | `/api/todos/:id/toggle` | Toggle `completed`                        |
+| `DELETE` | `/api/todos/:id`        | Delete a todo                             |
 
-```bash
-# Development mode (auto-restarts on file changes via nodemon)
-npm run dev
+## Project structure
 
-# Production mode
-npm start
+```text
+.
+├── .github/workflows/deploy.yml   # CI/CD: build, push to ECR, deploy to EC2
+├── docker-compose.yml             # local stack (builds images)
+├── docker-compose.prod.yml        # production stack (pulls images from ECR)
+├── DEPLOYMENT.md                  # AWS and pipeline setup guide
+├── client/                        # React app, Dockerfile, nginx.conf
+└── server/                        # Express API, Dockerfile
 ```
 
-The API server runs by default at `http://localhost:5000`.
-Health check URL: `http://localhost:5000/api/health`
+## Acknowledgements
 
----
-
-## 9. Running the Frontend
-
-From the `client/` directory:
-
-```bash
-# Start Vite development server
-npm run dev
-
-# Build for production
-npm run build
-
-# Preview the production build locally
-npm run preview
-```
-
-The frontend runs by default at `http://localhost:5173`.
-
----
-
-## 10. API Endpoint Documentation
-
-Base URL: `http://localhost:5000/api`
-
-| Method | Endpoint | Purpose |
-| ------ | -------- | ------- |
-| `GET` | `/api/health` | Check API and MongoDB connection status |
-| `GET` | `/api/todos` | Get all todos (newest first) |
-| `GET` | `/api/todos/:id` | Get a single todo by ID |
-| `POST` | `/api/todos` | Create a new todo |
-| `PUT` | `/api/todos/:id` | Update a todo's `title` and/or `description` |
-| `PATCH` | `/api/todos/:id/toggle` | Toggle a todo's `completed` status |
-| `DELETE` | `/api/todos/:id` | Delete a todo by ID |
-
-### Example Request & Responses
-
-**Create Todo (`POST /api/todos`)**
-```json
-{
-  "title": "Learn Express and Mongoose",
-  "description": "Build and test the Todo REST API"
-}
-```
-
-**Success Response (`201 Created`)**
-```json
-{
-  "success": true,
-  "message": "Todo created successfully",
-  "data": {
-    "_id": "674d8f20a1b2c3d4e5f60708",
-    "title": "Learn Express and Mongoose",
-    "description": "Build and test the Todo REST API",
-    "completed": false,
-    "createdAt": "2026-12-02T13:50:00.000Z",
-    "updatedAt": "2026-12-02T13:50:00.000Z"
-  }
-}
-```
-
-**Update Todo (`PUT /api/todos/:id`)**
-```json
-{
-  "title": "Learn Express and Mongoose",
-  "description": "Completed REST endpoints and error middleware"
-}
-```
-
-**Error Response (`400 Bad Request` / `404 Not Found`)**
-```json
-{
-  "success": false,
-  "message": "Todo not found"
-}
-```
-
----
-
-## 11. Common Troubleshooting
-
-- **Backend fails to start with `MONGODB_URI is not defined`:**
-  Make sure you created `server/.env` from `server/.env.example` and included `MONGODB_URI`.
-- **Backend fails with `ECONNREFUSED 127.0.0.1:27017`:**
-  Local MongoDB is not running. Start `mongod` / `brew services start mongodb-community`, or switch `MONGODB_URI` to a MongoDB Atlas connection string.
-- **CORS error in browser console:**
-  Verify `CLIENT_URL` in `server/.env` matches your Vite URL (`http://localhost:5173`) without extra mismatched port numbers.
-- **Frontend cannot reach API (`Unable to reach the server`):**
-  Confirm the backend is running on port `5000` and `VITE_API_BASE_URL` in `client/.env` points to `http://localhost:5000/api`. Restart Vite after editing `client/.env`.
-"# docker-to-do" 
+Thanks to Tijo T Joseph for his guidance through the program, and to NeST Digital Academy for the opportunity.
